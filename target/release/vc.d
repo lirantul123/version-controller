@@ -1,0 +1,1 @@
+/Users/lirantulchinski/Projects/rev/target/release/vc: /Users/lirantulchinski/Projects/rev/src/core/hash.rs /Users/lirantulchinski/Projects/rev/src/core/mod.rs /Users/lirantulchinski/Projects/rev/src/core/object.rs /Users/lirantulchinski/Projects/rev/src/core/repo.rs /Users/lirantulchinski/Projects/rev/src/lib.rs /Users/lirantulchinski/Projects/rev/src/main.rs
