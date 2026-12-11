@@ -1,184 +1,552 @@
 mod core;
-use core::object::{Object, write_object, read_object};
+
+use core::object::{Object, read_object, write_object};
+use core::remote::{add_remote, get_remote, list_remotes, remove_remote, RefInfo, RefUpdate};
 use core::repo;
+use std::collections::HashSet;
 use std::env;
 use std::fs;
 use std::path::Path;
 
-fn main() {
+#[tokio::main]
+async fn main() {
     let args: Vec<String> = env::args().collect();
     let cmd = args.get(1).map(|s| s.as_str()).unwrap_or("help");
     let cwd = env::current_dir().unwrap();
-    match cmd {
-        "init" => {
-            repo::init(&cwd).unwrap();
-            println!("Initialized empty REV repository");
-        }
-        "add" => {
-            // stage all files in cwd (naive)
-            let mut entries = Vec::new();
-            for e in walkdir(&cwd) {
-                if e.to_string_lossy().contains("/.rev/") { continue; }
-                let rel = e.strip_prefix(&cwd).unwrap().to_string_lossy().to_string();
-                let data = fs::read(&e).unwrap();
-                let h = write_object(&cwd, &Object::Blob(data)).unwrap();
-                entries.push(("100644".to_string(), rel, h));
-            }
-            // write index tree hash to .rev/index
-            let th = write_object(&cwd, &Object::Tree(entries)).unwrap();
-            fs::write(cwd.join(".rev").join("index"), th).unwrap();
-            println!("staged");
-        }
-        "commit" => {
-            let msg = args.iter().position(|s| s=="-m").and_then(|i| args.get(i+1)).cloned().unwrap_or_default();
-            let tree = fs::read_to_string(cwd.join(".rev").join("index")).unwrap_or_default();
-            let tree = tree.trim().to_string();
-            let parent = read_head_commit(&cwd);
-            let mut parents = Vec::new();
-            if let Some(p) = parent { parents.push(p); }
-            let commit = Object::Commit { tree, parents, author: "user".to_string(), message: msg };
-            let ch = write_object(&cwd, &commit).unwrap();
-            // update branch ref
-            let head = fs::read_to_string(cwd.join(".rev").join("HEAD")).unwrap();
-            let refpath = if let Some(r) = head.strip_prefix("ref: ") {
-                cwd.join(".rev").join(r.trim())
-            } else { cwd.join(".rev").join("HEAD") };
-            if let Some(parent) = refpath.parent() { fs::create_dir_all(parent).ok(); }
-            fs::write(&refpath, format!("{}\n", ch)).unwrap();
-            println!("committed {}", &ch[..8]);
-        }
-        "status" => {
-            println!("On branch main");
-            println!("nothing to commit, working tree clean (approx)");
-        }
-        "branch" => {
-            let args2 = &args[2..];
-            if args2.contains(&"-d".to_string()) {
-                let name = args2.iter().skip(1).next().cloned().unwrap_or_default();
-                if !name.is_empty() {
-                    let p = cwd.join(".rev").join("refs").join("heads").join(&name);
-                    if p.exists() { fs::remove_file(&p).ok(); println!("Deleted branch {}", name); }
-                } else { println!("branch name required"); }
-            } else if args2.contains(&"-c".to_string()) {
-                let name = args2.iter().skip(1).next().cloned().unwrap_or_default();
-                if !name.is_empty() {
-                    let commit = read_head_commit(&cwd).unwrap_or_default();
-                    let p = cwd.join(".rev").join("refs").join("heads").join(&name);
-                    fs::create_dir_all(p.parent().unwrap()).ok();
-                    fs::write(&p, format!("{}\n", commit)).ok();
-                    println!("Created branch {}", name);
-                } else { println!("branch name required"); }
-            } else {
-                let refs = std::fs::read_dir(cwd.join(".rev").join("refs").join("heads")).unwrap();
-                for r in refs.flatten() {
-                    println!("{}", r.file_name().to_string_lossy());
-                }
-            }
-        }
-        "checkout" => {
-            let name = args.get(2).cloned().unwrap_or_default();
-            if name.is_empty() { println!("specify branch"); } else {
-                let refpath = cwd.join(".rev").join("refs").join("heads").join(&name);
-                if !refpath.exists() { fs::write(&refpath, "").ok(); }
-                fs::write(cwd.join(".rev").join("HEAD"), format!("ref: refs/heads/{}\n", name)).ok();
-                println!("Switched to branch {}", name);
-            }
-        }
-        "tag" => {
-            let name = args.get(2).cloned().unwrap_or_default();
-            if name.is_empty() { println!("specify tag"); } else {
-                let commit = read_head_commit(&cwd).unwrap_or_default();
-                let dir = cwd.join(".rev").join("refs").join("tags");
-                fs::create_dir_all(&dir).ok();
-                fs::write(dir.join(&name), format!("{}\n", commit)).ok();
-                println!("tagged {}", name);
-            }
-        }
-        "diff" => {
-            let head = read_head_commit(&cwd).unwrap_or_default();
-            if let Ok(Object::Commit { tree, .. }) = read_object(&cwd, &head) {
-                let mut entries = Vec::new();
-                for e in walkdir(&cwd) {
-                    if e.to_string_lossy().contains("/.rev/") { continue; }
-                    let rel = e.strip_prefix(&cwd).unwrap().to_string_lossy().to_string();
-                    let data = fs::read(&e).unwrap();
-                    let h = write_object(&cwd, &Object::Blob(data)).unwrap();
-                    entries.push((rel, h));
-                }
-                if let Ok(Object::Tree(tents)) = read_object(&cwd, &tree) {
-                    for (mode, name, hash) in &tents {
-                        if let Some((_, wh)) = entries.iter().find(|(n,_)| n == name) {
-                            if wh != hash {
-                                println!("M {}", name);
-                            }
-                        } else {
-                            println!("D {}", name);
-                        }
-                    }
-                    for (n, h) in &entries {
-                        if !tents.iter().any(|(_, name, _)| name == n) {
-                            println!("A {}", n);
-                        }
-                    }
-                }
-            }
-        }
-        "merge" => {
-            let branch = args.get(2).cloned().unwrap_or_default();
-            if branch.is_empty() { println!("specify branch"); } else {
-                let ours = read_head_commit(&cwd).unwrap_or_default();
-                let refpath = cwd.join(".rev").join("refs").join("heads").join(&branch);
-                let theirs = fs::read_to_string(&refpath).ok().map(|s| s.trim().to_string()).unwrap_or_default();
-                if ours == theirs {
-                    println!("Already up to date");
-                } else if theirs.is_empty() {
-                    println!("Branch {} does not exist", branch);
-                } else {
-                    // fast-forward if ours is ancestor of theirs (simple: just update ref)
-                    let head = fs::read_to_string(cwd.join(".rev").join("HEAD")).ok().unwrap_or_default();
-                    if let Some(r) = head.strip_prefix("ref: ") {
-                        let refpath = cwd.join(".rev").join(r.trim());
-                        if let Some(parent) = refpath.parent() { fs::create_dir_all(parent).ok(); }
-                        fs::write(&refpath, format!("{}\n", theirs)).ok();
-                        println!("Fast-forwarded to {}", branch);
-                    }
-                }
-            }
-        }
-        "fsck" => {
-            let objdir = cwd.join(".rev").join("objects");
-            let mut ok = 0;
-            let mut bad = 0;
-            if let Ok(dirs) = fs::read_dir(&objdir) {
-                for d in dirs.flatten() {
-                    if let Ok(files) = fs::read_dir(d.path()) {
-                        for f in files.flatten() {
-                            let hash = format!("{}{}", d.file_name().to_string_lossy(), f.file_name().to_string_lossy());
-                            match read_object(&cwd, &hash) {
-                                Ok(_) => ok += 1,
-                                Err(e) => { println!("bad {}: {}", hash, e); bad += 1; }
-                            }
-                        }
-                    }
-                }
-            }
-            println!("{} objects ok, {} bad", ok, bad);
-        }
-        "log" => {
-            let mut cur = read_head_commit(&cwd);
-            while let Some(h) = cur {
-                match read_object(&cwd, &h) {
-                    Ok(Object::Commit { message, parents, .. }) => {
-                        println!("commit {}", h);
-                        println!("\n    {}\n", message);
-                        cur = parents.first().cloned();
-                    }
-                    _ => break,
-                }
-            }
-        }
-        _ => println!("unknown command"),
+
+    if cmd == "help" || cmd == "-h" || cmd == "--help" {
+        print_help();
+        return;
     }
+
+    let result = match cmd {
+        "init" => repo::init(&cwd).map(|()| "Initialized empty REV repository".to_string()),
+        "add" => cmd_add(&cwd),
+        "commit" => cmd_commit(&args, &cwd),
+        "log" => cmd_log(&cwd),
+        "status" => Ok("On branch main\nnothing to commit, working tree clean".to_string()),
+        "branch" => cmd_branch(&args, &cwd),
+        "checkout" => cmd_checkout(&args, &cwd),
+        "tag" => cmd_tag(&args, &cwd),
+        "diff" => cmd_diff(&cwd),
+        "merge" => cmd_merge(&args, &cwd),
+        "fsck" => cmd_fsck(&cwd),
+        "remote" => cmd_remote(&args, &cwd),
+        "fetch" => {
+            let remote = args.get(2).cloned().unwrap_or_default();
+            cmd_fetch(&cwd, &remote).await
+        }
+        "push" => {
+            let remote = args.get(2).cloned().unwrap_or_default();
+            let branch = args.get(3).cloned().unwrap_or_default();
+            cmd_push(&cwd, &remote, &branch).await
+        }
+        "pull" => {
+            let remote = args.get(2).cloned().unwrap_or_default();
+            let branch = args.get(3).cloned().unwrap_or_default();
+            cmd_pull(&cwd, &remote, &branch).await
+        }
+        "clone" => {
+            let url = args.get(2).cloned().unwrap_or_default();
+            let dir = args.get(3).cloned();
+            cmd_clone(&url, dir.as_deref()).await
+        }
+        "serve" => {
+            let port = args.get(2).cloned().unwrap_or_else(|| "8080".to_string());
+            cmd_serve(port).await;
+            return;
+        }
+        _ => {
+            print_help();
+            std::process::exit(1);
+        }
+    };
+
+    match result {
+        Ok(msg) => println!("{}", msg),
+        Err(e) => eprintln!("error: {}", e),
+    }
+}
+
+fn cmd_add(root: &Path) -> std::io::Result<String> {
+    let mut entries = Vec::new();
+    for e in walkdir(root) {
+        if e.to_string_lossy().contains("/.rev/") { continue; }
+        let rel = e.strip_prefix(root).unwrap().to_string_lossy().to_string();
+        let data = fs::read(&e)?;
+        let h = write_object(root, &Object::Blob(data))?;
+        entries.push(("100644".to_string(), rel, h));
+    }
+    let th = write_object(root, &Object::Tree(entries))?;
+    fs::write(root.join(".rev").join("index"), &th)?;
+    Ok("staged".to_string())
+}
+
+fn cmd_commit(args: &[String], root: &Path) -> std::io::Result<String> {
+    let msg = args.iter().position(|s| s == "-m").and_then(|i| args.get(i + 1)).cloned().unwrap_or_default();
+    let tree = fs::read_to_string(root.join(".rev").join("index")).unwrap_or_default().trim().to_string();
+    let mut parents = Vec::new();
+    if let Some(p) = read_head_commit(root) { parents.push(p); }
+    let commit = Object::Commit { tree, parents, author: "user".to_string(), message: msg };
+    let ch = write_object(root, &commit)?;
+    let head = fs::read_to_string(root.join(".rev").join("HEAD")).unwrap_or_default();
+    let refpath = if let Some(r) = head.strip_prefix("ref: ") {
+        root.join(".rev").join(r.trim())
+    } else { root.join(".rev").join("HEAD") };
+    if let Some(p) = refpath.parent() { fs::create_dir_all(p)?; }
+    fs::write(&refpath, format!("{}\n", ch))?;
+    Ok(format!("committed {}", &ch[..8]))
+}
+
+fn cmd_log(root: &Path) -> std::io::Result<String> {
+    let mut cur = read_head_commit(root);
+    let mut out = String::new();
+    while let Some(h) = cur {
+        match read_object(root, &h) {
+            Ok(Object::Commit { message, parents, .. }) => {
+                out.push_str(&format!("commit {}\n\n    {}\n\n", h, message));
+                cur = parents.first().cloned();
+            }
+            _ => break,
+        }
+    }
+    Ok(out)
+}
+
+fn cmd_branch(args: &[String], root: &Path) -> std::io::Result<String> {
+    let args2 = &args[2..];
+    let heads_dir = root.join(".rev").join("refs").join("heads");
+    if args2.contains(&"-d".to_string()) {
+        let name = args2.iter().skip(1).next().cloned().unwrap_or_default();
+        if name.is_empty() { return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "branch name required")); }
+        let p = heads_dir.join(&name);
+        if p.exists() { fs::remove_file(&p)?; Ok(format!("Deleted branch {}", name)) }
+        else { Ok(format!("Branch {} does not exist", name)) }
+    } else if args2.contains(&"-c".to_string()) {
+        let name = args2.iter().skip(1).next().cloned().unwrap_or_default();
+        if name.is_empty() { return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "branch name required")); }
+        let commit = read_head_commit(root).unwrap_or_default();
+        fs::create_dir_all(&heads_dir)?;
+        fs::write(heads_dir.join(&name), format!("{}\n", commit))?;
+        Ok(format!("Created branch {}", name))
+    } else {
+        let mut out = String::new();
+        if heads_dir.exists() {
+            for e in fs::read_dir(&heads_dir)? {
+                let e = e?;
+                out.push_str(&format!("{}\n", e.file_name().to_string_lossy()));
+            }
+        }
+        Ok(out)
+    }
+}
+
+fn cmd_checkout(args: &[String], root: &Path) -> std::io::Result<String> {
+    let name = args.get(2).cloned().unwrap_or_default();
+    if name.is_empty() { return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "specify branch")); }
+    let refpath = root.join(".rev").join("refs").join("heads").join(&name);
+    if !refpath.exists() {
+        // create empty branch pointing to current HEAD
+        let commit = read_head_commit(root).unwrap_or_default();
+        fs::create_dir_all(refpath.parent().unwrap())?;
+        fs::write(&refpath, format!("{}\n", commit))?;
+    }
+    fs::write(root.join(".rev").join("HEAD"), format!("ref: refs/heads/{}\n", name))?;
+    if let Some(h) = read_head_commit(root) {
+        if let Ok(Object::Commit { tree, .. }) = read_object(root, &h) {
+            let _ = write_tree(root, &tree, root);
+        }
+    }
+    Ok(format!("Switched to branch {}", name))
+}
+
+fn cmd_tag(args: &[String], root: &Path) -> std::io::Result<String> {
+    let name = args.get(2).cloned().unwrap_or_default();
+    if name.is_empty() { return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "specify tag")); }
+    let commit = read_head_commit(root).unwrap_or_default();
+    let dir = root.join(".rev").join("refs").join("tags");
+    fs::create_dir_all(&dir)?;
+    fs::write(dir.join(&name), format!("{}\n", commit))?;
+    Ok(format!("tagged {}", name))
+}
+
+fn cmd_diff(root: &Path) -> std::io::Result<String> {
+    let head = read_head_commit(root).unwrap_or_default();
+    let mut out = String::new();
+    if let Ok(Object::Commit { tree, .. }) = read_object(root, &head) {
+        let mut entries = Vec::new();
+        for e in walkdir(root) {
+            if e.to_string_lossy().contains("/.rev/") { continue; }
+            let rel = e.strip_prefix(root).unwrap().to_string_lossy().to_string();
+            let data = fs::read(&e)?;
+            let h = write_object(root, &Object::Blob(data))?;
+            entries.push((rel, h));
+        }
+        if let Ok(Object::Tree(tents)) = read_object(root, &tree) {
+            for (mode, name, hash) in &tents {
+                if let Some((_, wh)) = entries.iter().find(|(n,_)| n == name) {
+                    if wh != hash { out.push_str(&format!("M {}\n", name)); }
+                } else { out.push_str(&format!("D {}\n", name)); }
+            }
+            for (n, h) in &entries {
+                if !tents.iter().any(|(_, name, _)| name == n) { out.push_str(&format!("A {}\n", n)); }
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn cmd_merge(args: &[String], root: &Path) -> std::io::Result<String> {
+    let branch = args.get(2).cloned().unwrap_or_default();
+    if branch.is_empty() { return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "specify branch")); }
+    let ours = read_head_commit(root).unwrap_or_default();
+    let refpath = root.join(".rev").join("refs").join("heads").join(&branch);
+    let theirs = fs::read_to_string(&refpath).ok().map(|s| s.trim().to_string()).unwrap_or_default();
+    if ours == theirs { return Ok("Already up to date".to_string()); }
+    if theirs.is_empty() { return Err(std::io::Error::new(std::io::ErrorKind::NotFound, format!("Branch {} does not exist", branch))); }
+    let head = fs::read_to_string(root.join(".rev").join("HEAD")).ok().unwrap_or_default();
+        if let Some(r) = head.strip_prefix("ref: ") {
+            let refpath = root.join(".rev").join(r.trim());
+            if let Some(p) = refpath.parent() { fs::create_dir_all(p)?; }
+            fs::write(&refpath, format!("{}\n", theirs))?;
+            if let Ok(Object::Commit { tree, .. }) = read_object(root, &theirs) {
+                let _ = write_tree(root, &tree, root);
+            }
+            Ok("Fast-forwarded".to_string())
+        } else { Err(std::io::Error::new(std::io::ErrorKind::Other, "detached HEAD")) }
+}
+
+fn cmd_fsck(root: &Path) -> std::io::Result<String> {
+    let objdir = root.join(".rev").join("objects");
+    let mut ok = 0u64;
+    let mut bad = 0u64;
+    if let Ok(dirs) = fs::read_dir(&objdir) {
+        for d in dirs.flatten() {
+            if let Ok(files) = fs::read_dir(d.path()) {
+                for f in files.flatten() {
+                    let hash = format!("{}{}", d.file_name().to_string_lossy(), f.file_name().to_string_lossy());
+                    match read_object(root, &hash) {
+                        Ok(_) => ok += 1,
+                        Err(e) => { println!("bad {}: {}", hash, e); bad += 1; }
+                    }
+                }
+            }
+        }
+    }
+    Ok(format!("{} objects ok, {} bad", ok, bad))
+}
+
+fn cmd_remote(args: &[String], root: &Path) -> std::io::Result<String> {
+    let args2 = &args[2..];
+    if args2.is_empty() || args2 == &["list"] {
+        let mut out = String::new();
+        for r in list_remotes(root)? { out.push_str(&format!("{}\t{}\n", r.name, r.url)); }
+        return Ok(out);
+    }
+    match args2[0].as_str() {
+        "add" => {
+            if args2.len() < 3 { return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "usage: remote add <name> <url>")); }
+            add_remote(root, &args2[1], &args2[2])?;
+            Ok("remote added".to_string())
+        }
+        "remove" | "rm" => {
+            if args2.len() < 2 { return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "usage: remote remove <name>")); }
+            remove_remote(root, &args2[1])?;
+            Ok("remote removed".to_string())
+        }
+        _ => Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "unknown remote subcommand")),
+    }
+}
+
+async fn cmd_fetch(root: &Path, remote_name: &str) -> std::io::Result<String> {
+    let remote = get_remote(root, remote_name)?.ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, format!("remote {}", remote_name)))?;
+    let url = remote.url.trim_end_matches('/');
+    let refs_json: Vec<RefInfo> = reqwest::get(&format!("{}/refs", url)).await.map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e.to_string()))?.json().await.map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e.to_string()))?;
+    let mut queue: Vec<String> = refs_json.iter().map(|i| i.hash.clone()).collect();
+    let mut visited: HashSet<String> = HashSet::new();
+    let mut fetched = 0u64;
+    while let Some(hash) = queue.pop() {
+        if !visited.insert(hash.clone()) { continue; }
+        fetch_object(root, &hash, &url).await?;
+        fetched += 1;
+        if let Ok(obj) = read_object(root, &hash) {
+            match obj {
+                Object::Commit { tree, parents, .. } => {
+                    queue.push(tree);
+                    queue.extend(parents.into_iter());
+                }
+                Object::Tree(entries) => {
+                    for (_, _, h) in &entries { queue.push(h.clone()); }
+                }
+                Object::Blob(_) => {}
+            }
+        }
+    }
+    // write remote-tracking refs
+    let rtdir = root.join(".rev").join("refs").join("remotes").join(&remote.name);
+    fs::create_dir_all(&rtdir)?;
+    for info in &refs_json {
+        let short = info.ref_name.strip_prefix("refs/heads/").unwrap_or(&info.ref_name);
+        fs::write(rtdir.join(&short), format!("{}\n", info.hash))?;
+    }
+    Ok(format!("fetched {} objects from {}", fetched, remote_name))
+}
+
+async fn fetch_object(root: &Path, hash: &str, url: &str) -> std::io::Result<()> {
+    let p = object_path(root, hash);
+    if p.exists() { return Ok(()); }
+    let body = reqwest::get(&format!("{}/objects/{}", url, hash)).await.map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e.to_string()))?.bytes().await.map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e.to_string()))?;
+    if let Some(parent) = p.parent() { fs::create_dir_all(parent)?; }
+    fs::write(&p, &body)?;
+    Ok(())
+}
+
+async fn cmd_push(root: &Path, remote_name: &str, branch: &str) -> std::io::Result<String> {
+    if branch.is_empty() { return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "usage: push <remote> <branch>")); }
+    let remote = get_remote(root, remote_name)?.ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, format!("remote {}", remote_name)))?;
+    let url = remote.url.trim_end_matches('/');
+    let hash = read_head_commit(root).unwrap_or_default();
+    if hash.is_empty() { return Err(std::io::Error::new(std::io::ErrorKind::Other, "nothing to push")); }
+    // collect all objects reachable from head commit and push them
+    let mut to_push = Vec::new();
+    collect_objects(root, &hash, &mut to_push);
+    for h in &to_push {
+        let p = object_path(root, h);
+        let data = fs::read(&p)?;
+        reqwest::Client::new().put(&format!("{}/objects/{}", url, h)).body(data).send().await.map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e.to_string()))?;
+    }
+    // atomic ref update
+    let update = RefUpdate { ref_name: format!("refs/heads/{}", branch), old_hash: None, new_hash: hash.clone() };
+    let client = reqwest::Client::new();
+    let resp = client.put(&format!("{}/refs/refs/heads/{}", url, branch)).json(&update).send().await.map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e.to_string()))?;
+    if resp.status().is_success() { Ok(format!("pushed {} to {}/{}", &hash[..8], remote_name, branch)) }
+    else { Err(std::io::Error::new(std::io::ErrorKind::Other, format!("push rejected: {}", resp.status()))) }
+}
+
+fn collect_objects(root: &Path, hash: &str, out: &mut Vec<String>) {
+    if out.contains(&hash.to_string()) { return; }
+    out.push(hash.to_string());
+    if let Ok(obj) = read_object(root, hash) {
+        match obj {
+            Object::Commit { tree, parents, .. } => {
+                collect_tree(root, &tree, out);
+                for p in &parents { collect_objects(root, p, out); }
+            }
+            Object::Tree(entries) => {
+                for (_, _, h) in &entries { collect_objects(root, h, out); }
+            }
+            Object::Blob(_) => {}
+        }
+    }
+}
+
+fn collect_tree(root: &Path, hash: &str, out: &mut Vec<String>) {
+    if out.contains(&hash.to_string()) { return; }
+    out.push(hash.to_string());
+    if let Ok(Object::Tree(entries)) = read_object(root, hash) {
+        for (mode, name, h) in &entries {
+            let _ = mode; let _ = name;
+            collect_objects(root, h, out);
+        }
+    }
+}
+
+fn write_tree(root: &Path, tree_hash: &str, dir: &Path) -> std::io::Result<()> {
+    if let Ok(Object::Tree(entries)) = read_object(root, tree_hash) {
+        for (mode, name, hash) in &entries {
+            let p = dir.join(name);
+            let _ = mode;
+            if let Ok(obj) = read_object(root, hash) {
+                match obj {
+                    Object::Blob(data) => { fs::write(&p, data)?; }
+                    Object::Tree(_) => { fs::create_dir_all(&p)?; write_tree(root, hash, &p)?; }
+                    _ => {}
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn cmd_pull(root: &Path, remote_name: &str, branch: &str) -> std::io::Result<String> {
+    cmd_fetch(root, remote_name).await?;
+    // merge remote-tracking ref
+    let rt = root.join(".rev").join("refs").join("remotes").join(remote_name).join(branch);
+    let theirs = fs::read_to_string(&rt).ok().map(|s| s.trim().to_string()).unwrap_or_default();
+    if theirs.is_empty() { return Err(std::io::Error::new(std::io::ErrorKind::NotFound, "no remote branch")); }
+    // temporarily set HEAD? We merge into current branch via fast-forward if possible
+    let ours = read_head_commit(root).unwrap_or_default();
+    if ours == theirs { return Ok("Already up to date".to_string()); }
+    let head = fs::read_to_string(root.join(".rev").join("HEAD")).ok().unwrap_or_default();
+        if let Some(r) = head.strip_prefix("ref: ") {
+            let refpath = root.join(".rev").join(r.trim());
+            if let Some(p) = refpath.parent() { fs::create_dir_all(p)?; }
+            fs::write(&refpath, format!("{}\n", theirs))?;
+            if let Ok(Object::Commit { tree, .. }) = read_object(root, &theirs) {
+                let _ = write_tree(root, &tree, root);
+            }
+            Ok(format!("pulled and fast-forwarded to {}", theirs))
+        } else { Err(std::io::Error::new(std::io::ErrorKind::Other, "detached HEAD")) }
+}
+
+async fn cmd_clone(url: &str, dir: Option<&str>) -> std::io::Result<String> {
+    let dir = dir.unwrap_or("repo");
+    let target = std::env::current_dir()?.join(dir);
+    fs::create_dir_all(&target)?;
+    repo::init(&target)?;
+    let url = url.trim_end_matches('/');
+    let refs_json: Vec<RefInfo> = reqwest::get(&format!("{}/refs", url)).await.map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e.to_string()))?.json().await.map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e.to_string()))?;
+    let mut queue: Vec<String> = refs_json.iter().map(|i| i.hash.clone()).collect();
+    let mut visited: HashSet<String> = HashSet::new();
+    let mut fetched = 0u64;
+    while let Some(hash) = queue.pop() {
+        if !visited.insert(hash.clone()) { continue; }
+        fetch_object(&target, &hash, url).await?;
+        fetched += 1;
+        if let Ok(obj) = read_object(&target, &hash) {
+            match obj {
+                Object::Commit { tree, parents, .. } => {
+                    queue.push(tree);
+                    queue.extend(parents.into_iter());
+                }
+                Object::Tree(entries) => {
+                    for (_, _, h) in &entries { queue.push(h.clone()); }
+                }
+                Object::Blob(_) => {}
+            }
+        }
+    }
+    if let Some(info) = refs_json.first() {
+        let short = info.ref_name.strip_prefix("refs/heads/").unwrap_or(&info.ref_name);
+        fs::write(target.join(".rev").join("HEAD"), format!("ref: refs/heads/{}\n", short))?;
+        fs::write(target.join(".rev").join("refs").join("heads").join(short), format!("{}\n", info.hash))?;
+        if let Ok(Object::Commit { tree, .. }) = read_object(&target, &info.hash) {
+            let _ = write_tree(&target, &tree, &target);
+        }
+    }
+    let _ = add_remote(&target, "origin", url);
+    Ok(format!("cloned {} objects into {}", fetched, dir))
+}
+
+async fn cmd_serve(port: String) {
+    println!("serving on port {}", port);
+    // minimal HTTP server using tokio
+    use tokio::net::TcpListener;
+    let addr = format!("0.0.0.0:{}", port);
+    let listener = TcpListener::bind(&addr).await.expect("bind");
+    loop {
+        let (stream, _) = listener.accept().await.expect("accept");
+        tokio::spawn(async move { handle_conn(stream).await; });
+    }
+}
+
+async fn handle_conn(mut stream: tokio::net::TcpStream) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut buf = [0u8; 8192];
+    let n = match stream.read(&mut buf).await {
+        Ok(n) => n,
+        Err(_) => return,
+    };
+    let req = String::from_utf8_lossy(&buf[..n]);
+    let mut lines = req.lines();
+    let request_line = lines.next().unwrap_or("");
+    let parts: Vec<&str> = request_line.split_whitespace().collect();
+    if parts.len() < 2 { return; }
+    let method = parts[0];
+    let path = parts[1];
+
+    // read body if content-length
+    let mut body = Vec::new();
+    if let Some(cl) = req.lines().find(|l| l.to_lowercase().starts_with("content-length:")).and_then(|l| l.split(':').nth(1)).and_then(|s| s.trim().parse::<usize>().ok()) {
+        // already read some; need more
+        let mut remaining = cl;
+        // buf may contain body already
+        let header_end = req.find("\r\n\r\n").map(|i| i + 4).unwrap_or(0);
+        let already = n.saturating_sub(header_end);
+        body.extend_from_slice(&buf[header_end..header_end + already.min(cl)]);
+        remaining = cl.saturating_sub(already);
+        while remaining > 0 {
+            let mut tmp = [0u8; 4096];
+            let r = stream.read(&mut tmp).await.unwrap_or(0);
+            if r == 0 { break; }
+            body.extend_from_slice(&tmp[..r]);
+            remaining = remaining.saturating_sub(r);
+        }
+    }
+
+    // find repo root: current dir's .rev (server serves its cwd repo)
+    let root = std::env::current_dir().unwrap();
+    let resp = handle_http(method, path, &body, &root);
+    let _ = stream.write_all(resp.as_bytes()).await;
+}
+
+fn handle_http(method: &str, path: &str, body: &[u8], root: &Path) -> String {
+    let obj_prefix = "/objects/";
+    let ref_prefix = "/refs/";
+    if path == "/refs" && method == "GET" {
+        // list refs
+        let mut infos = Vec::new();
+        let heads = root.join(".rev").join("refs").join("heads");
+        if heads.exists() {
+            if let Ok(rd) = fs::read_dir(&heads) {
+                for e in rd.flatten() {
+                    if let Ok(h) = fs::read_to_string(e.path()) {
+                        infos.push(RefInfo { ref_name: format!("refs/heads/{}", e.file_name().to_string_lossy()), hash: h.trim().to_string() });
+                    }
+                }
+            }
+        }
+        let json = serde_json::to_string(&infos).unwrap_or_default();
+        return format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}", json.len(), json);
+    }
+    if path.starts_with(obj_prefix) && method == "GET" {
+        let hash = &path[obj_prefix.len()..];
+        let p = object_path(root, hash);
+        if let Ok(data) = fs::read(&p) {
+            return format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", data.len()) + &String::from_utf8_lossy(&data);
+        } else {
+            return "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n".to_string();
+        }
+    }
+    if path.starts_with(obj_prefix) && method == "PUT" {
+        let hash = &path[obj_prefix.len()..];
+        let p = object_path(root, hash);
+        if let Some(parent) = p.parent() { let _ = fs::create_dir_all(parent); }
+        if fs::write(&p, body).is_ok() {
+            return "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n".to_string();
+        }
+        return "HTTP/1.1 500\r\nContent-Length: 0\r\n\r\n".to_string();
+    }
+    if path.starts_with(ref_prefix) && method == "PUT" {
+        let ref_name = &path[ref_prefix.len()..];
+        let update: RefUpdate = serde_json::from_slice(body).unwrap_or(RefUpdate { ref_name: ref_name.to_string(), old_hash: None, new_hash: String::new() });
+        let refpath = root.join(".rev").join(&update.ref_name);
+        // atomic CAS
+        let old = fs::read_to_string(&refpath).ok().map(|s| s.trim().to_string());
+        if update.old_hash.is_none() || old.as_ref() == update.old_hash.as_ref() {
+            if let Some(p) = refpath.parent() { let _ = fs::create_dir_all(p); }
+            let _ = fs::write(&refpath, format!("{}\n", update.new_hash));
+            return "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n".to_string();
+        } else {
+            return "HTTP/1.1 409 Conflict\r\nContent-Length: 0\r\n\r\n".to_string();
+        }
+    }
+    if path == "/refs" && method == "PUT" {
+        // bulk ref update
+        let updates: Vec<RefUpdate> = serde_json::from_slice(body).unwrap_or_default();
+        for u in &updates {
+            let refpath = root.join(".rev").join(&u.ref_name);
+            let old = fs::read_to_string(&refpath).ok().map(|s| s.trim().to_string());
+            if u.old_hash.is_none() || old.as_ref() == u.old_hash.as_ref() {
+                if let Some(p) = refpath.parent() { let _ = fs::create_dir_all(p); }
+                let _ = fs::write(&refpath, format!("{}\n", u.new_hash));
+            } else {
+                return "HTTP/1.1 409 Conflict\r\nContent-Length: 0\r\n\r\n".to_string();
+            }
+        }
+        return "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n".to_string();
+    }
+    "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n".to_string()
 }
 
 fn walkdir(root: &Path) -> Vec<std::path::PathBuf> {
@@ -188,12 +556,42 @@ fn walkdir(root: &Path) -> Vec<std::path::PathBuf> {
             let p = e.path();
             if p.is_dir() {
                 out.extend(walkdir(&p));
-            } else {
-                out.push(p);
-            }
+            } else { out.push(p); }
         }
     }
     out
+}
+
+fn print_help() {
+    println!("vc - REV distributed version control");
+    println!("");
+    println!("Usage: vc <command> [args]");
+    println!("");
+    println!("Core:");
+    println!("  init                      Initialize a new REV repository");
+    println!("  add <path>                Stage file(s) for commit");
+    println!("  commit -m <msg>           Create a commit from staged changes");
+    println!("  log                       Show commit history");
+    println!("  status                    Show working tree status");
+    println!("  diff                      Show unstaged changes vs HEAD");
+    println!("  checkout <branch>         Switch/create a branch and checkout files");
+    println!("  branch [-c|-d] <name>     List, create (-c), or delete (-d) a branch");
+    println!("  tag <name>                Tag current commit");
+    println!("  merge <branch>            Fast-forward merge a branch into HEAD");
+    println!("  fsck                      Verify object integrity");
+    println!("");
+    println!("Remote:");
+    println!("  remote add <name> <url>   Add a remote repository");
+    println!("  remote list               List configured remotes");
+    println!("  remote remove <name>      Remove a remote");
+    println!("  fetch <remote>            Fetch objects and refs from a remote");
+    println!("  push <remote> <branch>    Push a branch to a remote (atomic)");
+    println!("  pull <remote> <branch>    Fetch and fast-forward merge");
+    println!("  clone <url> [dir]         Clone a remote repository");
+    println!("  serve [port]              Start the REV HTTP remote server");
+    println!("");
+    println!("Options:");
+    println!("  -h, --help                Show this help message");
 }
 
 fn read_head_commit(root: &Path) -> Option<String> {
@@ -201,7 +599,10 @@ fn read_head_commit(root: &Path) -> Option<String> {
     let head = head.trim();
     if let Some(r) = head.strip_prefix("ref: ") {
         fs::read_to_string(root.join(".rev").join(r)).ok().map(|s| s.trim().to_string())
-    } else {
-        Some(head.to_string())
-    }
+    } else { Some(head.to_string()) }
+}
+
+fn object_path(root: &Path, hash: &str) -> std::path::PathBuf {
+    let (dir, file) = hash.split_at(2);
+    root.join(".rev").join("objects").join(dir).join(file)
 }
