@@ -32,7 +32,7 @@ async fn main() {
         "merge" => cmd_merge(&args, &cwd),
         "fsck" => cmd_fsck(&cwd),
         "show" => cmd_show(&args, &cwd),
-        "remove" | "r" => cmd_remove(&args, &cwd),
+        "remove" | "rm" => cmd_remove(&args, &cwd),
         "remote" => cmd_remote(&args, &cwd),
         "fetch" => {
             let remote = args.get(2).cloned().unwrap_or_default();
@@ -323,7 +323,7 @@ fn cmd_remove(args: &[String], root: &Path) -> std::io::Result<String> {
 
     // rebuild index tree without removed entries
     let index = fs::read_to_string(root.join(".rev").join("index")).unwrap_or_default().trim().to_string();
-    if index.is_empty() { return Ok("removed".to_string()); }
+    if index.is_empty() { return Ok(String::new()); }
 
     if let Ok(Object::Tree(entries)) = read_object(root, &index) {
         let remove_set: std::collections::HashSet<&str> = targets.iter().copied().collect();
@@ -333,7 +333,7 @@ fn cmd_remove(args: &[String], root: &Path) -> std::io::Result<String> {
         let new_tree = write_object(root, &Object::Tree(new_entries))?;
         fs::write(root.join(".rev").join("index"), &new_tree)?;
     }
-    Ok("removed".to_string())
+    Ok(String::new())
 }
 
 fn cmd_show(args: &[String], root: &Path) -> std::io::Result<String> {
@@ -763,7 +763,7 @@ fn print_help() {
     println!("  log                       Show commit history");
     println!("  status                    Show working tree status (color-coded)");
     println!("  diff                      Show unstaged changes vs HEAD");
-    println!("  remove|r <file>...        Remove file(s) from working tree and index");
+    println!("  remove|rm <file>...        Remove file(s) from working tree and index");
     println!("  show added                List staged files");
     println!("  show commited             List files in HEAD commit");
     println!("  show pushed               List files last pushed");
