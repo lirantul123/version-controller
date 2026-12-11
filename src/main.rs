@@ -255,7 +255,7 @@ fn collect_working_files(root: &Path, dir: &Path, out: &mut std::collections::Ha
 fn cmd_status(root: &Path) -> std::io::Result<String> {
     let RED = "\x1b[31m";
     let BLUE = "\x1b[34m";
-    let MAGENTA = "\x1b[35m";
+    let ORANGE = "\x1b[38;5;208m";
     let RESET = "\x1b[0m";
     let BOLD = "\x1b[1m";
 
@@ -293,7 +293,7 @@ fn cmd_status(root: &Path) -> std::io::Result<String> {
                 out.push_str(&format!("{}  {}{}\n", RED, path, RESET));
             } else {
                 // Untracked (magenta)
-                out.push_str(&format!("{}  {}{}\n", MAGENTA, path, RESET));
+                out.push_str(&format!("{}  {}{}\n", ORANGE, path, RESET));
             }
         }
     }
