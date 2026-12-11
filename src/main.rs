@@ -20,17 +20,19 @@ async fn main() {
     }
 
     let result = match cmd {
-        "init" => repo::init(&cwd).map(|()| "Initialized empty REV repository".to_string()),
+        "init" => repo::init(&cwd).map(|()| "Initialized empty VC repository".to_string()),
         "add" => cmd_add(&cwd),
         "commit" => cmd_commit(&args, &cwd),
         "log" => cmd_log(&cwd),
-        "status" => Ok("On branch main\nnothing to commit, working tree clean".to_string()),
+        "status" => cmd_status(&cwd),
         "branch" => cmd_branch(&args, &cwd),
         "checkout" => cmd_checkout(&args, &cwd),
         "tag" => cmd_tag(&args, &cwd),
         "diff" => cmd_diff(&cwd),
         "merge" => cmd_merge(&args, &cwd),
         "fsck" => cmd_fsck(&cwd),
+        "show" => cmd_show(&args, &cwd),
+        "remove" | "r" => cmd_remove(&args, &cwd),
         "remote" => cmd_remote(&args, &cwd),
         "fetch" => {
             let remote = args.get(2).cloned().unwrap_or_default();
@@ -196,6 +198,191 @@ fn cmd_diff(root: &Path) -> std::io::Result<String> {
     Ok(out)
 }
 
+fn tree_files_map(root: &Path, tree_hash: &str) -> std::io::Result<std::collections::HashMap<String, String>> {
+    let mut map = std::collections::HashMap::new();
+    if let Ok(Object::Tree(entries)) = read_object(root, tree_hash) {
+        for (mode, name, hash) in &entries {
+            let _ = mode;
+            if let Ok(obj) = read_object(root, hash) {
+                match obj {
+                    Object::Blob(_) => { map.insert(name.clone(), hash.clone()); }
+                    Object::Tree(_) => {
+                        let sub = tree_files_map(root, hash)?;
+                        for (p, h) in &sub {
+                            map.insert(format!("{}/{}", name, p), h.clone());
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    Ok(map)
+}
+
+fn blob_hash(data: &[u8]) -> String {
+    let mut v = b"blob ".to_vec();
+    v.extend_from_slice(data.len().to_string().as_bytes());
+    v.push(0);
+    v.extend_from_slice(data);
+    crate::core::hash::sha256(&v)
+}
+
+fn working_files_map(root: &Path) -> std::io::Result<std::collections::HashMap<String, String>> {
+    let mut map = std::collections::HashMap::new();
+    collect_working_files(root, root, &mut map)?;
+    Ok(map)
+}
+
+fn collect_working_files(root: &Path, dir: &Path, out: &mut std::collections::HashMap<String, String>) -> std::io::Result<()> {
+    if let Ok(rd) = fs::read_dir(dir) {
+        for e in rd.flatten() {
+            let p = e.path();
+            if p.to_string_lossy().contains("/.rev/") { continue; }
+            if p.is_dir() {
+                collect_working_files(root, &p, out)?;
+            } else {
+                let rel = p.strip_prefix(root).unwrap().to_string_lossy().to_string();
+                let data = fs::read(&p)?;
+                let h = blob_hash(&data);
+                out.insert(rel, h);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn cmd_status(root: &Path) -> std::io::Result<String> {
+    let RED = "\x1b[31m";
+    let BLUE = "\x1b[34m";
+    let MAGENTA = "\x1b[35m";
+    let RESET = "\x1b[0m";
+    let BOLD = "\x1b[1m";
+
+    let head = read_head_commit(root).unwrap_or_default();
+    let committed = if !head.is_empty() {
+        if let Ok(Object::Commit { tree, .. }) = read_object(root, &head) {
+            tree_files_map(root, &tree).unwrap_or_default()
+        } else { std::collections::HashMap::new() }
+    } else { std::collections::HashMap::new() };
+
+    let index = fs::read_to_string(root.join(".rev").join("index")).unwrap_or_default().trim().to_string();
+    let staged = if !index.is_empty() {
+        tree_files_map(root, &index).unwrap_or_default()
+    } else { committed.clone() };
+
+    let working = working_files_map(root)?;
+
+    let mut out = String::new();
+    out.push_str(&format!("{}On branch main{}\n", BOLD, RESET));
+
+    // Staged (blue) - files in index
+    let mut staged_list: Vec<_> = staged.iter().collect();
+    staged_list.sort_by(|a, b| a.0.cmp(b.0));
+    for (path, _) in &staged_list {
+        out.push_str(&format!("{}  {}{}\n", BLUE, path, RESET));
+    }
+
+    // Modified (red) - in working but hash differs from staged
+    let mut work_list: Vec<_> = working.iter().collect();
+    work_list.sort_by(|a, b| a.0.cmp(b.0));
+    for (path, hash) in &work_list {
+        let staged_hash = staged.get(*path);
+        if staged_hash != Some(hash) {
+            if committed.get(*path).is_some() {
+                out.push_str(&format!("{}  {}{}\n", RED, path, RESET));
+            } else {
+                // Untracked (magenta)
+                out.push_str(&format!("{}  {}{}\n", MAGENTA, path, RESET));
+            }
+        }
+    }
+
+    // Deleted (red) - in staged but not in working
+    for (path, _) in &staged_list {
+        if !working.contains_key(*path) {
+            out.push_str(&format!("{}  {}{}\n", RED, path, RESET));
+        }
+    }
+
+    if staged_list.is_empty() && work_list.iter().all(|(p, h)| staged.get(*p) == Some(h)) && staged_list.iter().all(|(p,_)| working.contains_key(*p)) {
+        out.push_str("nothing to commit, working tree clean\n");
+    }
+    Ok(out)
+}
+
+fn cmd_remove(args: &[String], root: &Path) -> std::io::Result<String> {
+    let targets: Vec<&str> = args[2..].iter().map(|s| s.as_str()).collect();
+    if targets.is_empty() { return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "usage: vc remove <file>...")); }
+
+    // delete from working tree
+    for t in &targets {
+        let p = root.join(t);
+        if p.exists() { fs::remove_file(&p)?; }
+    }
+
+    // rebuild index tree without removed entries
+    let index = fs::read_to_string(root.join(".rev").join("index")).unwrap_or_default().trim().to_string();
+    if index.is_empty() { return Ok("removed".to_string()); }
+
+    if let Ok(Object::Tree(entries)) = read_object(root, &index) {
+        let remove_set: std::collections::HashSet<&str> = targets.iter().copied().collect();
+        let new_entries: Vec<(String, String, String)> = entries.into_iter()
+            .filter(|(_, name, _)| !remove_set.contains(name.as_str()))
+            .collect();
+        let new_tree = write_object(root, &Object::Tree(new_entries))?;
+        fs::write(root.join(".rev").join("index"), &new_tree)?;
+    }
+    Ok("removed".to_string())
+}
+
+fn cmd_show(args: &[String], root: &Path) -> std::io::Result<String> {
+    let sub = args.get(2).cloned().unwrap_or_default();
+    match sub.as_str() {
+        "added" => {
+            let index = fs::read_to_string(root.join(".rev").join("index")).unwrap_or_default().trim().to_string();
+            if index.is_empty() { return Ok("nothing staged\n".to_string()); }
+            let map = tree_files_map(root, &index)?;
+            let mut keys: Vec<_> = map.keys().collect();
+            keys.sort();
+            let mut out = String::new();
+            for k in keys { out.push_str(&format!("{}\n", k)); }
+            Ok(out)
+        }
+        "commited" | "committed" => {
+            let head = read_head_commit(root).unwrap_or_default();
+            if head.is_empty() { return Ok("no commits\n".to_string()); }
+            if let Ok(Object::Commit { tree, .. }) = read_object(root, &head) {
+                let map = tree_files_map(root, &tree)?;
+                let mut keys: Vec<_> = map.keys().collect();
+                keys.sort();
+                let mut out = String::new();
+                for k in keys { out.push_str(&format!("{}\n", k)); }
+                Ok(out)
+            } else { Ok("no commits\n".to_string()) }
+        }
+        "pushed" => {
+            let p = root.join(".rev").join("pushed");
+            let hash = fs::read_to_string(&p).unwrap_or_default().trim().to_string();
+            if hash.is_empty() { return Ok("nothing pushed yet\n".to_string()); }
+            if let Ok(obj) = read_object(root, &hash) {
+                match obj {
+                    Object::Commit { tree, .. } => {
+                        let map = tree_files_map(root, &tree)?;
+                        let mut keys: Vec<_> = map.keys().collect();
+                        keys.sort();
+                        let mut out = String::new();
+                        for k in keys { out.push_str(&format!("{}\n", k)); }
+                        Ok(out)
+                    }
+                    _ => Ok("no pushed ref\n".to_string()),
+                }
+            } else { Ok("nothing pushed yet\n".to_string()) }
+        }
+        _ => Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "usage: vc show added|commited|pushed")),
+    }
+}
+
 fn cmd_merge(args: &[String], root: &Path) -> std::io::Result<String> {
     let branch = args.get(2).cloned().unwrap_or_default();
     if branch.is_empty() { return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "specify branch")); }
@@ -319,8 +506,10 @@ async fn cmd_push(root: &Path, remote_name: &str, branch: &str) -> std::io::Resu
     let update = RefUpdate { ref_name: format!("refs/heads/{}", branch), old_hash: None, new_hash: hash.clone() };
     let client = reqwest::Client::new();
     let resp = client.put(&format!("{}/refs/refs/heads/{}", url, branch)).json(&update).send().await.map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e.to_string()))?;
-    if resp.status().is_success() { Ok(format!("pushed {} to {}/{}", &hash[..8], remote_name, branch)) }
-    else { Err(std::io::Error::new(std::io::ErrorKind::Other, format!("push rejected: {}", resp.status()))) }
+    if resp.status().is_success() {
+        let _ = fs::write(root.join(".rev").join("pushed"), format!("{}\n", hash));
+        Ok(format!("pushed {} to {}/{}", &hash[..8], remote_name, branch))
+    } else { Err(std::io::Error::new(std::io::ErrorKind::Other, format!("push rejected: {}", resp.status()))) }
 }
 
 fn collect_objects(root: &Path, hash: &str, out: &mut Vec<String>) {
@@ -563,17 +752,21 @@ fn walkdir(root: &Path) -> Vec<std::path::PathBuf> {
 }
 
 fn print_help() {
-    println!("vc - REV distributed version control");
+    println!("vc - VC distributed version control");
     println!("");
     println!("Usage: vc <command> [args]");
     println!("");
     println!("Core:");
-    println!("  init                      Initialize a new REV repository");
+    println!("  init                      Initialize a new VC repository");
     println!("  add <path>                Stage file(s) for commit");
     println!("  commit -m <msg>           Create a commit from staged changes");
     println!("  log                       Show commit history");
-    println!("  status                    Show working tree status");
+    println!("  status                    Show working tree status (color-coded)");
     println!("  diff                      Show unstaged changes vs HEAD");
+    println!("  remove|r <file>...        Remove file(s) from working tree and index");
+    println!("  show added                List staged files");
+    println!("  show commited             List files in HEAD commit");
+    println!("  show pushed               List files last pushed");
     println!("  checkout <branch>         Switch/create a branch and checkout files");
     println!("  branch [-c|-d] <name>     List, create (-c), or delete (-d) a branch");
     println!("  tag <name>                Tag current commit");
@@ -588,7 +781,7 @@ fn print_help() {
     println!("  push <remote> <branch>    Push a branch to a remote (atomic)");
     println!("  pull <remote> <branch>    Fetch and fast-forward merge");
     println!("  clone <url> [dir]         Clone a remote repository");
-    println!("  serve [port]              Start the REV HTTP remote server");
+    println!("  serve [port]              Start the VC HTTP remote server");
     println!("");
     println!("Options:");
     println!("  -h, --help                Show this help message");
