@@ -32,7 +32,7 @@ async fn main() {
         "merge" => cmd_merge(&args, &cwd),
         "fsck" => cmd_fsck(&cwd),
         "show" => cmd_show(&args, &cwd),
-        "remove" | "rm" => cmd_remove(&args, &cwd),
+        "remove" | "rm" | "r" => cmd_remove(&args, &cwd),
         "remote" => cmd_remote(&args, &cwd),
         "fetch" => {
             let remote = args.get(2).cloned().unwrap_or_default();
