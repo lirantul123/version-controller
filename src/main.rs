@@ -128,14 +128,13 @@ fn cmd_branch(args: &[String], root: &Path) -> std::io::Result<String> {
     let _lock = Lock::acquire(root)?;
     let args2 = &args[2..];
     let heads_dir = root.join(".rev").join("refs").join("heads");
+    let name: String = args2.iter().filter(|a| !a.starts_with('-')).next().cloned().unwrap_or_default();
     if args2.contains(&"-d".to_string()) {
-        let name = args2.iter().skip(1).next().cloned().unwrap_or_default();
         if name.is_empty() { return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "branch name required")); }
         let p = heads_dir.join(&name);
         if p.exists() { fs::remove_file(&p)?; Ok(format!("Deleted branch {}", name)) }
         else { Ok(format!("Branch {} does not exist", name)) }
-    } else if args2.contains(&"-c".to_string()) {
-        let name = args2.iter().skip(1).next().cloned().unwrap_or_default();
+    } else if args2.contains(&"-c".to_string()) || args2.contains(&"--create".to_string()) {
         if name.is_empty() { return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "branch name required")); }
         let commit = read_head_commit(root).unwrap_or_default();
         fs::create_dir_all(&heads_dir)?;
@@ -146,7 +145,10 @@ fn cmd_branch(args: &[String], root: &Path) -> std::io::Result<String> {
         if heads_dir.exists() {
             for e in fs::read_dir(&heads_dir)? {
                 let e = e?;
-                out.push_str(&format!("{}\n", e.file_name().to_string_lossy()));
+                let fname = e.file_name().to_string_lossy().to_string();
+                if !fname.starts_with('-') {
+                    out.push_str(&format!("{}\n", fname));
+                }
             }
         }
         Ok(out)
@@ -155,19 +157,26 @@ fn cmd_branch(args: &[String], root: &Path) -> std::io::Result<String> {
 
 fn cmd_checkout(args: &[String], root: &Path) -> std::io::Result<String> {
     let _lock = Lock::acquire(root)?;
-    let name = args.get(2).cloned().unwrap_or_default();
+    let args2 = &args[2..];
+    let create = args2.contains(&"-c".to_string()) || args2.contains(&"--create".to_string());
+    let name: String = args2.iter().filter(|a| !a.starts_with('-')).next().cloned().unwrap_or_default();
     if name.is_empty() { return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "specify branch")); }
     let refpath = root.join(".rev").join("refs").join("heads").join(&name);
     if !refpath.exists() {
-        // create empty branch pointing to current HEAD
-        let commit = read_head_commit(root).unwrap_or_default();
-        fs::create_dir_all(refpath.parent().unwrap())?;
-        fs::write(&refpath, format!("{}\n", commit))?;
+        if create {
+            let commit = read_head_commit(root).unwrap_or_default();
+            fs::create_dir_all(refpath.parent().unwrap())?;
+            fs::write(&refpath, format!("{}\n", commit))?;
+        } else {
+            return Err(std::io::Error::new(std::io::ErrorKind::NotFound, format!("Branch {} does not exist", name)));
+        }
     }
     fs::write(root.join(".rev").join("HEAD"), format!("ref: refs/heads/{}\n", name))?;
     if let Some(h) = read_head_commit(root) {
-        if let Ok(Object::Commit { tree, .. }) = read_object(root, &h) {
-            let _ = write_tree(root, &tree, root);
+        if !h.is_empty() {
+            if let Ok(Object::Commit { tree, .. }) = read_object(root, &h) {
+                let _ = write_tree(root, &tree, root);
+            }
         }
     }
     Ok(format!("Switched to branch {}", name))
@@ -271,6 +280,10 @@ fn cmd_status(root: &Path) -> std::io::Result<String> {
     let BOLD = "\x1b[1m";
 
     let head = read_head_commit(root).unwrap_or_default();
+    let branch_name = fs::read_to_string(root.join(".rev").join("HEAD")).ok()
+        .and_then(|h| h.trim().strip_prefix("ref: ").map(|s| s.trim().to_string()))
+        .and_then(|r| r.strip_prefix("refs/heads/").map(|s| s.to_string()))
+        .unwrap_or_else(|| "main".to_string());
     let committed = if !head.is_empty() {
         if let Ok(Object::Commit { tree, .. }) = read_object(root, &head) {
             tree_files_map(root, &tree).unwrap_or_default()
@@ -285,7 +298,7 @@ fn cmd_status(root: &Path) -> std::io::Result<String> {
     let working = working_files_map(root)?;
 
     let mut out = String::new();
-    out.push_str(&format!("{}On branch main{}\n", BOLD, RESET));
+    out.push_str(&format!("{}On branch {}{}\n", BOLD, branch_name, RESET));
 
     // Staged (blue) - files in index
     let mut staged_list: Vec<_> = staged.iter().collect();
