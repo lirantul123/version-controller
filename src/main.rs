@@ -1,5 +1,6 @@
 mod core;
 
+use core::lock::Lock;
 use core::object::{Object, read_object, write_object};
 use core::remote::{add_remote, get_remote, list_remotes, remove_remote, RefInfo, RefUpdate};
 use core::repo;
@@ -71,6 +72,7 @@ async fn main() {
 }
 
 fn cmd_add(root: &Path) -> std::io::Result<String> {
+    let _lock = Lock::acquire(root)?;
     let mut entries = Vec::new();
     for e in walkdir(root) {
         if e.to_string_lossy().contains("/.rev/") { continue; }
@@ -85,6 +87,7 @@ fn cmd_add(root: &Path) -> std::io::Result<String> {
 }
 
 fn cmd_commit(args: &[String], root: &Path) -> std::io::Result<String> {
+    let _lock = Lock::acquire(root)?;
     let msg = args.iter().position(|s| s == "-m").and_then(|i| args.get(i + 1)).cloned().unwrap_or_default();
     let tree = fs::read_to_string(root.join(".rev").join("index")).unwrap_or_default().trim().to_string();
     let mut parents = Vec::new();
@@ -116,6 +119,7 @@ fn cmd_log(root: &Path) -> std::io::Result<String> {
 }
 
 fn cmd_branch(args: &[String], root: &Path) -> std::io::Result<String> {
+    let _lock = Lock::acquire(root)?;
     let args2 = &args[2..];
     let heads_dir = root.join(".rev").join("refs").join("heads");
     if args2.contains(&"-d".to_string()) {
@@ -144,6 +148,7 @@ fn cmd_branch(args: &[String], root: &Path) -> std::io::Result<String> {
 }
 
 fn cmd_checkout(args: &[String], root: &Path) -> std::io::Result<String> {
+    let _lock = Lock::acquire(root)?;
     let name = args.get(2).cloned().unwrap_or_default();
     if name.is_empty() { return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "specify branch")); }
     let refpath = root.join(".rev").join("refs").join("heads").join(&name);
@@ -384,6 +389,7 @@ fn cmd_show(args: &[String], root: &Path) -> std::io::Result<String> {
 }
 
 fn cmd_merge(args: &[String], root: &Path) -> std::io::Result<String> {
+    let _lock = Lock::acquire(root)?;
     let branch = args.get(2).cloned().unwrap_or_default();
     if branch.is_empty() { return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "specify branch")); }
     let ours = read_head_commit(root).unwrap_or_default();
@@ -404,21 +410,90 @@ fn cmd_merge(args: &[String], root: &Path) -> std::io::Result<String> {
 }
 
 fn cmd_fsck(root: &Path) -> std::io::Result<String> {
-    let objdir = root.join(".rev").join("objects");
     let mut ok = 0u64;
     let mut bad = 0u64;
-    if let Ok(dirs) = fs::read_dir(&objdir) {
-        for d in dirs.flatten() {
-            if let Ok(files) = fs::read_dir(d.path()) {
-                for f in files.flatten() {
-                    let hash = format!("{}{}", d.file_name().to_string_lossy(), f.file_name().to_string_lossy());
-                    match read_object(root, &hash) {
-                        Ok(_) => ok += 1,
-                        Err(e) => { println!("bad {}: {}", hash, e); bad += 1; }
+    let mut issues: Vec<String> = Vec::new();
+
+    // 1. Verify all objects
+    let objdir = root.join(".rev").join("objects");
+    if objdir.exists() {
+        if let Ok(dirs) = fs::read_dir(&objdir) {
+            for d in dirs.flatten() {
+                if let Ok(files) = fs::read_dir(d.path()) {
+                    for f in files.flatten() {
+                        let hash = format!("{}{}", d.file_name().to_string_lossy(), f.file_name().to_string_lossy());
+                        match read_object(root, &hash) {
+                            Ok(_) => ok += 1,
+                            Err(e) => { println!("bad object {}: {}", hash, e); bad += 1; }
+                        }
                     }
                 }
             }
         }
+    }
+
+    // 2. Verify HEAD
+    let head_path = root.join(".rev").join("HEAD");
+    if head_path.exists() {
+        let head = fs::read_to_string(&head_path)?;
+        if let Some(r) = head.strip_prefix("ref: ") {
+            let ref_path = root.join(".rev").join(r.trim());
+            if !ref_path.exists() {
+                issues.push(format!("HEAD points to missing ref: {}", r.trim()));
+                bad += 1;
+            } else {
+                let target_hash = fs::read_to_string(&ref_path)?.trim().to_string();
+                if !target_hash.is_empty() {
+                    match read_object(root, &target_hash) {
+                        Ok(_) => ok += 1,
+                        Err(e) => { println!("bad ref target {}: {}", target_hash, e); bad += 1; }
+                    }
+                }
+            }
+        } else {
+            // HEAD is a direct hash
+            let target_hash = head.trim();
+            if !target_hash.is_empty() {
+                match read_object(root, target_hash) {
+                    Ok(_) => ok += 1,
+                    Err(e) => { println!("bad HEAD target {}: {}", target_hash, e); bad += 1; }
+                }
+            }
+        }
+    }
+
+    // 3. Verify branch refs
+    let heads_dir = root.join(".rev").join("refs").join("heads");
+    if heads_dir.exists() {
+        if let Ok(rd) = fs::read_dir(&heads_dir) {
+            for e in rd.flatten() {
+                let name = e.file_name().to_string_lossy().to_string();
+                let hash = fs::read_to_string(e.path())?.trim().to_string();
+                if !hash.is_empty() {
+                    match read_object(root, &hash) {
+                        Ok(_) => ok += 1,
+                        Err(e) => { println!("bad branch {} target {}: {}", name, hash, e); bad += 1; }
+                    }
+                }
+            }
+        }
+    }
+
+    // 4. Verify index
+    let index_path = root.join(".rev").join("index");
+    if index_path.exists() {
+        let index_hash = fs::read_to_string(&index_path)?.trim().to_string();
+        if !index_hash.is_empty() {
+            match read_object(root, &index_hash) {
+                Ok(Object::Tree(_)) => ok += 1,
+                Ok(_) => { issues.push(format!("index does not point to a tree object: {}", index_hash)); bad += 1; }
+                Err(e) => { println!("bad index target {}: {}", index_hash, e); bad += 1; }
+            }
+        }
+    }
+
+    if !issues.is_empty() {
+        for issue in &issues { println!("issue: {}", issue); }
     }
     Ok(format!("{} objects ok, {} bad", ok, bad))
 }
@@ -448,7 +523,18 @@ fn cmd_remote(args: &[String], root: &Path) -> std::io::Result<String> {
 async fn cmd_fetch(root: &Path, remote_name: &str) -> std::io::Result<String> {
     let remote = get_remote(root, remote_name)?.ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, format!("remote {}", remote_name)))?;
     let url = remote.url.trim_end_matches('/');
-    let refs_json: Vec<RefInfo> = reqwest::get(&format!("{}/refs", url)).await.map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e.to_string()))?.json().await.map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e.to_string()))?;
+    let mut req = reqwest::Client::new().get(&format!("{}/refs", url));
+    if let Some(t) = bearer_token() {
+        req = req.header("Authorization", format!("Bearer {}", t));
+    }
+    let resp = req.send().await.map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e.to_string()))?;
+    if resp.status() == 401 {
+        return Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "authentication required: set VC_TOKEN"));
+    }
+    if !resp.status().is_success() {
+        return Err(std::io::Error::new(std::io::ErrorKind::Other, format!("server returned {}", resp.status())));
+    }
+    let refs_json: Vec<RefInfo> = resp.json().await.map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e.to_string()))?;
     let mut queue: Vec<String> = refs_json.iter().map(|i| i.hash.clone()).collect();
     let mut visited: HashSet<String> = HashSet::new();
     let mut fetched = 0u64;
@@ -479,10 +565,28 @@ async fn cmd_fetch(root: &Path, remote_name: &str) -> std::io::Result<String> {
     Ok(format!("fetched {} objects from {}", fetched, remote_name))
 }
 
+fn bearer_token() -> Option<String> {
+    std::env::var("VC_TOKEN").ok()
+}
+
 async fn fetch_object(root: &Path, hash: &str, url: &str) -> std::io::Result<()> {
     let p = object_path(root, hash);
     if p.exists() { return Ok(()); }
-    let body = reqwest::get(&format!("{}/objects/{}", url, hash)).await.map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e.to_string()))?.bytes().await.map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e.to_string()))?;
+    let client = reqwest::Client::new();
+    let mut req = client.get(&format!("{}/objects/{}", url, hash));
+    if let Some(t) = bearer_token() {
+        req = req.header("Authorization", format!("Bearer {}", t));
+    }
+    let body = {
+        let resp = req.send().await.map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e.to_string()))?;
+        if resp.status() == 401 {
+            return Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "authentication required: set VC_TOKEN"));
+        }
+        if !resp.status().is_success() {
+            return Err(std::io::Error::new(std::io::ErrorKind::Other, format!("server returned {}", resp.status())));
+        }
+        resp.bytes().await.map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e.to_string()))?
+    };
     if let Some(parent) = p.parent() { fs::create_dir_all(parent)?; }
     fs::write(&p, &body)?;
     Ok(())
@@ -497,15 +601,38 @@ async fn cmd_push(root: &Path, remote_name: &str, branch: &str) -> std::io::Resu
     // collect all objects reachable from head commit and push them
     let mut to_push = Vec::new();
     collect_objects(root, &hash, &mut to_push);
+    let client = reqwest::Client::new();
     for h in &to_push {
         let p = object_path(root, h);
         let data = fs::read(&p)?;
-        reqwest::Client::new().put(&format!("{}/objects/{}", url, h)).body(data).send().await.map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e.to_string()))?;
+        let mut req = client.put(&format!("{}/objects/{}", url, h)).body(data);
+        if let Some(t) = bearer_token() {
+            req = req.header("Authorization", format!("Bearer {}", t));
+        }
+        let resp = req.send().await.map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e.to_string()))?;
+        if resp.status() == 401 {
+            return Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "authentication required: set VC_TOKEN"));
+        }
+        if !resp.status().is_success() {
+            return Err(std::io::Error::new(std::io::ErrorKind::Other, format!("server returned {}", resp.status())));
+        }
     }
     // atomic ref update
     let update = RefUpdate { ref_name: format!("refs/heads/{}", branch), old_hash: None, new_hash: hash.clone() };
-    let client = reqwest::Client::new();
-    let resp = client.put(&format!("{}/refs/refs/heads/{}", url, branch)).json(&update).send().await.map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e.to_string()))?;
+    let mut req = client.put(&format!("{}/refs/refs/heads/{}", url, branch)).json(&update);
+    if let Some(t) = bearer_token() {
+        req = req.header("Authorization", format!("Bearer {}", t));
+    }
+    let resp = req.send().await.map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e.to_string()))?;
+    if resp.status() == 401 {
+        return Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "authentication required: set VC_TOKEN"));
+    }
+    if resp.status() == 409 {
+        return Err(std::io::Error::new(std::io::ErrorKind::Other, "push rejected: remote ref has changed (non-fast-forward)"));
+    }
+    if !resp.status().is_success() {
+        return Err(std::io::Error::new(std::io::ErrorKind::Other, format!("push rejected: {}", resp.status())));
+    }
     if resp.status().is_success() {
         let _ = fs::write(root.join(".rev").join("pushed"), format!("{}\n", hash));
         Ok(format!("pushed {} to {}/{}", &hash[..8], remote_name, branch))
@@ -584,7 +711,18 @@ async fn cmd_clone(url: &str, dir: Option<&str>) -> std::io::Result<String> {
     fs::create_dir_all(&target)?;
     repo::init(&target)?;
     let url = url.trim_end_matches('/');
-    let refs_json: Vec<RefInfo> = reqwest::get(&format!("{}/refs", url)).await.map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e.to_string()))?.json().await.map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e.to_string()))?;
+    let mut req = reqwest::Client::new().get(&format!("{}/refs", url));
+    if let Some(t) = bearer_token() {
+        req = req.header("Authorization", format!("Bearer {}", t));
+    }
+    let resp = req.send().await.map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e.to_string()))?;
+    if resp.status() == 401 {
+        return Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "authentication required: set VC_TOKEN"));
+    }
+    if !resp.status().is_success() {
+        return Err(std::io::Error::new(std::io::ErrorKind::Other, format!("server returned {}", resp.status())));
+    }
+    let refs_json: Vec<RefInfo> = resp.json().await.map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e.to_string()))?;
     let mut queue: Vec<String> = refs_json.iter().map(|i| i.hash.clone()).collect();
     let mut visited: HashSet<String> = HashSet::new();
     let mut fetched = 0u64;
@@ -665,11 +803,22 @@ async fn handle_conn(mut stream: tokio::net::TcpStream) {
 
     // find repo root: current dir's .rev (server serves its cwd repo)
     let root = std::env::current_dir().unwrap();
-    let resp = handle_http(method, path, &body, &root);
+    let server_token = std::env::var("VC_SERVER_TOKEN").ok();
+    // extract bearer token from Authorization header
+    let client_token = req.lines().find(|l| l.to_lowercase().starts_with("authorization:")).and_then(|l| l.splitn(2, ':').nth(1)).map(|s| s.trim().to_string()).and_then(|s| s.strip_prefix("Bearer ").map(|s| s.to_string()));
+    let resp = handle_http(method, path, &body, &root, &server_token, &client_token);
     let _ = stream.write_all(resp.as_bytes()).await;
 }
 
-fn handle_http(method: &str, path: &str, body: &[u8], root: &Path) -> String {
+fn handle_http(method: &str, path: &str, body: &[u8], root: &Path, server_token: &Option<String>, client_token: &Option<String>) -> String {
+    // Authentication: if server requires a token, client must send it on all requests
+    let auth_required = server_token.is_some();
+    let auth_ok = server_token.as_ref().map_or(true, |t| client_token.as_ref() == Some(t));
+
+    if auth_required && !auth_ok {
+        return "HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\n\r\n".to_string();
+    }
+
     let obj_prefix = "/objects/";
     let ref_prefix = "/refs/";
     if path == "/refs" && method == "GET" {
@@ -707,6 +856,11 @@ fn handle_http(method: &str, path: &str, body: &[u8], root: &Path) -> String {
         return "HTTP/1.1 500\r\nContent-Length: 0\r\n\r\n".to_string();
     }
     if path.starts_with(ref_prefix) && method == "PUT" {
+        // Acquire exclusive lock for atomic ref update
+        let _lock = match Lock::acquire(root) {
+            Ok(l) => l,
+            Err(_) => return "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\n\r\n".to_string(),
+        };
         let ref_name = &path[ref_prefix.len()..];
         let update: RefUpdate = serde_json::from_slice(body).unwrap_or(RefUpdate { ref_name: ref_name.to_string(), old_hash: None, new_hash: String::new() });
         let refpath = root.join(".rev").join(&update.ref_name);
@@ -721,6 +875,11 @@ fn handle_http(method: &str, path: &str, body: &[u8], root: &Path) -> String {
         }
     }
     if path == "/refs" && method == "PUT" {
+        // Acquire exclusive lock for atomic bulk ref update
+        let _lock = match Lock::acquire(root) {
+            Ok(l) => l,
+            Err(_) => return "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\n\r\n".to_string(),
+        };
         // bulk ref update
         let updates: Vec<RefUpdate> = serde_json::from_slice(body).unwrap_or_default();
         for u in &updates {

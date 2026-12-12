@@ -81,10 +81,29 @@ pub fn write_object(root: &Path, obj: &Object) -> std::io::Result<String> {
 pub fn read_object(root: &Path, hash: &str) -> std::io::Result<Object> {
     let p = object_path(root, hash);
     let data = fs::read(&p)?;
+
+    // Integrity verification: the SHA-256 of the stored content must match the filename hash
+    let actual = sha256(&data);
+    if actual != hash {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!(
+                "object hash mismatch: expected {}, got {} (corrupted object)",
+                hash, actual
+            ),
+        ));
+    }
+
     // parse minimal
-    let null = data.iter().position(|&b| b == 0).unwrap();
-    let header = std::str::from_utf8(&data[..null]).unwrap();
-    let (typ, _) = header.split_once(' ').unwrap();
+    let null = data.iter().position(|&b| b == 0).ok_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::InvalidData, "object missing null terminator")
+    })?;
+    let header = std::str::from_utf8(&data[..null]).map_err(|_| {
+        std::io::Error::new(std::io::ErrorKind::InvalidData, "object header is not valid UTF-8")
+    })?;
+    let (typ, _) = header.split_once(' ').ok_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::InvalidData, "object header missing type")
+    })?;
     let body = &data[null + 1..];
     match typ {
         "blob" => Ok(Object::Blob(body.to_vec())),
@@ -121,6 +140,32 @@ pub fn read_object(root: &Path, hash: &str) -> std::io::Result<Object> {
             }
             Ok(Object::Commit { tree, parents, author, message })
         }
-        _ => Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "unknown object")),
+        _ => Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "unknown object type")),
     }
+}
+
+/// Verify that an object on disk matches its expected content hash.
+/// Returns Ok(()) if the object is intact, Err otherwise.
+pub fn verify_object(root: &Path, hash: &str) -> std::io::Result<()> {
+    let p = object_path(root, hash);
+    if !p.exists() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            format!("object {} not found", hash),
+        ));
+    }
+    let data = fs::read(&p)?;
+    let actual = sha256(&data);
+    if actual != hash {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!(
+                "object hash mismatch: expected {}, got {} (corrupted)",
+                hash, actual
+            ),
+        ));
+    }
+    // Also verify it parses as a known object type
+    read_object(root, hash)?;
+    Ok(())
 }
