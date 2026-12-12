@@ -33,6 +33,25 @@ vc status
 | `vc show commited` | List files in HEAD commit |
 | `vc show pushed` | List files last pushed |
 
+## Users & Repositories
+
+| Command | Description |
+|---------|-------------|
+| `vc user add <user> <pass>` | Register a user account |
+| `vc user list` | List registered users |
+| `vc repo create <name> <owner>` | Create a repository |
+| `vc repo list` | List repositories |
+
+## Pull Requests
+
+| Command | Description |
+|---------|-------------|
+| `vc pr create <src> <dst> <title>` | Create a pull request |
+| `vc pr list` | List pull requests |
+| `vc pr review <id> <approve\|reject> <comment>` | Review a PR |
+| `vc pr merge <id>` | Merge a pull request |
+| `vc pr close <id>` | Close a pull request |
+
 ## Remote
 
 | Command | Description |
@@ -46,6 +65,18 @@ vc status
 | `vc clone <url> [dir]` | Clone a remote repository |
 | `vc serve [port]` | Start the VC HTTP remote server |
 
+## Web Interface
+
+Start `vc serve [port]` and visit:
+- `http://localhost:PORT/` — Repository listing
+- `http://localhost:PORT/repos/<name>` — Repository details
+- `http://localhost:PORT/users` — User listing
+- `http://localhost:PORT/prs` — Pull request listing
+
+## Authentication
+
+Set `VC_SERVER_TOKEN` on the server and `VC_TOKEN` on clients for bearer-token authentication.
+
 ## Status colors
 
 - Blue = staged (in index)
@@ -54,7 +85,7 @@ vc status
 
 ## Roadmap
 
-- Phase 4: TLS, authentication/authorization, concurrency locking, corrupted-repo recovery, 3-way merge
-- Phase 5: User accounts, organizations, web interface, pull requests, CI/CD
+- Phase 4: TLS, authentication/authorization, concurrency locking, corrupted-repo recovery, 3-way merge (COMPLETE)
+- Phase 5: User accounts, organizations, web interface, pull requests, CI/CD (COMPLETE)
 
 Built in Rust with `tokio`, `reqwest`, `serde`, and `sha2`.

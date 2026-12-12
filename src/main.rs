@@ -1,8 +1,11 @@
 mod core;
 
+use core::auth::{AuthStore, UserRole};
 use core::lock::Lock;
 use core::object::{Object, read_object, write_object};
+use core::pull_request::PRStore;
 use core::remote::{add_remote, get_remote, list_remotes, remove_remote, RefInfo, RefUpdate};
+use core::repo_meta::RepoStore;
 use core::repo;
 use std::collections::HashSet;
 use std::env;
@@ -59,6 +62,9 @@ async fn main() {
             cmd_serve(port).await;
             return;
         }
+        "user" => cmd_user(&args),
+        "repo" => cmd_repo(&args),
+        "pr" => cmd_pr(&args),
         _ => {
             print_help();
             std::process::exit(1);
@@ -339,6 +345,128 @@ fn cmd_remove(args: &[String], root: &Path) -> std::io::Result<String> {
         fs::write(root.join(".rev").join("index"), &new_tree)?;
     }
     Ok(String::new())
+}
+
+fn cmd_user(args: &[String]) -> std::io::Result<String> {
+    let sub = args.get(2).cloned().unwrap_or_default();
+    let path = core::auth::auth_path()?;
+    let mut store = AuthStore::load(&path)?;
+    match sub.as_str() {
+        "add" => {
+            let username = args.get(3).cloned().unwrap_or_default();
+            let password = args.get(4).cloned().unwrap_or_default();
+            if username.is_empty() || password.is_empty() {
+                return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "usage: vc user add <username> <password>"));
+            }
+            store.register(&username, &password, UserRole::Member)?;
+            store.save(&path)?;
+            Ok(format!("user {} created", username))
+        }
+        "list" => {
+            store.save(&path)?;
+            let users = store.list_users();
+            if users.is_empty() { return Ok("no users".to_string()); }
+            let mut out = String::new();
+            for u in users {
+                out.push_str(&format!("{} ({:?})\n", u.username, u.role));
+            }
+            Ok(out)
+        }
+        _ => Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "usage: vc user add|list")),
+    }
+}
+
+fn cmd_repo(args: &[String]) -> std::io::Result<String> {
+    let sub = args.get(2).cloned().unwrap_or_default();
+    let path = core::repo_meta::repo_store_path()?;
+    let mut store = RepoStore::load(&path)?;
+    match sub.as_str() {
+        "create" => {
+            let name = args.get(3).cloned().unwrap_or_default();
+            let owner = args.get(4).cloned().unwrap_or_default();
+            if name.is_empty() || owner.is_empty() {
+                return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "usage: vc repo create <name> <owner>"));
+            }
+            let repos_dir = core::repo_meta::server_repos_dir()?;
+            let repo_path = repos_dir.join(&name);
+            store.create(&name, &owner, &repo_path.to_string_lossy(), "")?;
+            store.save(&path)?;
+            // initialize the actual repo on disk
+            crate::core::repo::init(&repo_path)?;
+            Ok(format!("repository {} created by {}", name, owner))
+        }
+        "list" => {
+            store.save(&path)?;
+            let repos = store.list();
+            if repos.is_empty() { return Ok("no repositories".to_string()); }
+            let mut out = String::new();
+            for r in repos {
+                out.push_str(&format!("{} (owner: {})\n", r.name, r.owner));
+            }
+            Ok(out)
+        }
+        _ => Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "usage: vc repo create|list")),
+    }
+}
+
+fn cmd_pr(args: &[String]) -> std::io::Result<String> {
+    let sub = args.get(2).cloned().unwrap_or_default();
+    let path = core::pull_request::pr_store_path()?;
+    let mut store = PRStore::load(&path)?;
+    match sub.as_str() {
+        "create" => {
+            let source = args.get(3).cloned().unwrap_or_default();
+            let target = args.get(4).cloned().unwrap_or_default();
+            let title = args.get(5).cloned().unwrap_or_default();
+            if source.is_empty() || target.is_empty() || title.is_empty() {
+                return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "usage: vc pr create <source> <target> <title>"));
+            }
+            // Get current HEAD commit as source commit
+            let cwd = std::env::current_dir()?;
+            let source_commit = crate::core::repo::read_head_commit(&cwd).unwrap_or_default();
+            let target_commit = source_commit.clone();
+            let id = store.create(&title, "", &source, &target, &source_commit, &target_commit, "user")?;
+            store.save(&path)?;
+            Ok(format!("pull request #{} created", id))
+        }
+        "list" => {
+            store.save(&path)?;
+            let prs = store.list();
+            if prs.is_empty() { return Ok("no pull requests".to_string()); }
+            let mut out = String::new();
+            for pr in prs {
+                out.push_str(&format!("#{} {} → {}: {} ({:?})\n", pr.id, pr.source_branch, pr.target_branch, pr.title, pr.status));
+            }
+            Ok(out)
+        }
+        "review" => {
+            let id: u64 = args.get(3).cloned().unwrap_or_default().parse().map_err(|_| {
+                std::io::Error::new(std::io::ErrorKind::InvalidInput, "invalid PR id")
+            })?;
+            let approve = args.get(4).cloned().unwrap_or_default() == "approve";
+            let comment = args.get(5).cloned().unwrap_or_default();
+            store.add_review(id, "user", &comment, approve)?;
+            store.save(&path)?;
+            Ok(format!("reviewed pull request #{}", id))
+        }
+        "merge" => {
+            let id: u64 = args.get(3).cloned().unwrap_or_default().parse().map_err(|_| {
+                std::io::Error::new(std::io::ErrorKind::InvalidInput, "invalid PR id")
+            })?;
+            store.merge(id)?;
+            store.save(&path)?;
+            Ok(format!("pull request #{} merged", id))
+        }
+        "close" => {
+            let id: u64 = args.get(3).cloned().unwrap_or_default().parse().map_err(|_| {
+                std::io::Error::new(std::io::ErrorKind::InvalidInput, "invalid PR id")
+            })?;
+            store.close(id)?;
+            store.save(&path)?;
+            Ok(format!("pull request #{} closed", id))
+        }
+        _ => Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "usage: vc pr create|list|review|merge|close")),
+    }
 }
 
 fn cmd_show(args: &[String], root: &Path) -> std::io::Result<String> {
@@ -894,6 +1022,54 @@ fn handle_http(method: &str, path: &str, body: &[u8], root: &Path, server_token:
         }
         return "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n".to_string();
     }
+
+    // Web interface routes
+    let data_dir = std::env::current_dir().unwrap().join("data");
+    if path == "/" && method == "GET" {
+        let store = RepoStore::load(&data_dir.join("repos.json")).unwrap_or(RepoStore { repos: std::collections::HashMap::new() });
+        let repos = store.list();
+        let mut html = String::from("<html><body><h1>VC Repositories</h1><ul>");
+        for r in repos {
+            html.push_str(&format!("<li><a href=\"/repos/{}\">{}</a> (owner: {})</li>", r.name, r.name, r.owner));
+        }
+        html.push_str("</ul><p><a href=\"/users\">Users</a> | <a href=\"/prs\">Pull Requests</a></p></body></html>");
+        return format!("HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\n\r\n{}", html.len(), html);
+    }
+    if path.starts_with("/repos/") && method == "GET" {
+        let name = &path["/repos/".len()..];
+        let store = RepoStore::load(&data_dir.join("repos.json")).unwrap_or(RepoStore { repos: std::collections::HashMap::new() });
+        if let Some(repo) = store.get(name) {
+            let mut html = String::from(&format!("<html><body><h1>Repository: {}</h1>", repo.name));
+            html.push_str(&format!("<p>Owner: {}</p>", repo.owner));
+            html.push_str(&format!("<p>Description: {}</p>", repo.description));
+            html.push_str(&format!("<p><a href=\"/\">Back to repos</a></p>"));
+            html.push_str("</body></html>");
+            return format!("HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\n\r\n{}", html.len(), html);
+        } else {
+            return "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n".to_string();
+        }
+    }
+    if path == "/prs" && method == "GET" {
+        let store = PRStore::load(&data_dir.join("pull_requests.json")).unwrap_or(PRStore { prs: std::collections::HashMap::new(), next_id: 1 });
+        let prs = store.list();
+        let mut html = String::from("<html><body><h1>Pull Requests</h1><ul>");
+        for pr in prs {
+            html.push_str(&format!("<li>#{} {} → {}: {} ({:?})</li>", pr.id, pr.source_branch, pr.target_branch, pr.title, pr.status));
+        }
+        html.push_str("</ul></body></html>");
+        return format!("HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\n\r\n{}", html.len(), html);
+    }
+    if path == "/users" && method == "GET" {
+        let store = AuthStore::load(&data_dir.join("users.json")).unwrap_or(AuthStore { users: std::collections::HashMap::new(), sessions: std::collections::HashMap::new() });
+        let users = store.list_users();
+        let mut html = String::from("<html><body><h1>Users</h1><ul>");
+        for u in users {
+            html.push_str(&format!("<li>{} ({:?})</li>", u.username, u.role));
+        }
+        html.push_str("</ul></body></html>");
+        return format!("HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\n\r\n{}", html.len(), html);
+    }
+
     "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n".to_string()
 }
 
@@ -941,6 +1117,21 @@ fn print_help() {
     println!("  pull <remote> <branch>    Fetch and fast-forward merge");
     println!("  clone <url> [dir]         Clone a remote repository");
     println!("  serve [port]              Start the VC HTTP remote server");
+    println!("");
+    println!("Users:");
+    println!("  user add <user> <pass>    Register a user account");
+    println!("  user list                 List registered users");
+    println!("");
+    println!("Repositories:");
+    println!("  repo create <name> <owner> Create a repository");
+    println!("  repo list                 List repositories");
+    println!("");
+    println!("Pull Requests:");
+    println!("  pr create <src> <dst> <title>  Create a pull request");
+    println!("  pr list                     List pull requests");
+    println!("  pr review <id> <approve|reject> <comment>  Review a PR");
+    println!("  pr merge <id>               Merge a pull request");
+    println!("  pr close <id>               Close a pull request");
     println!("");
     println!("Options:");
     println!("  -h, --help                Show this help message");
