@@ -1,4 +1,4 @@
-# VC — REV Distributed Version Control System
+# VC — Distributed Version Control System
 
 VC is a modern, production-grade distributed version control system written in Rust,
 inspired by Git but built as an independent implementation.

@@ -1041,49 +1041,254 @@ fn handle_http(method: &str, path: &str, body: &[u8], root: &Path, server_token:
     if path == "/" && method == "GET" {
         let store = RepoStore::load(&data_dir.join("repos.json")).unwrap_or(RepoStore { repos: std::collections::HashMap::new() });
         let repos = store.list();
-        let mut html = String::from("<html><body><h1>VC Repositories</h1><ul>");
-        for r in repos {
-            html.push_str(&format!("<li><a href=\"/repos/{}\">{}</a> (owner: {})</li>", r.name, r.name, r.owner));
-        }
-        html.push_str("</ul><p><a href=\"/users\">Users</a> | <a href=\"/prs\">Pull Requests</a></p></body></html>");
-        return format!("HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\n\r\n{}", html.len(), html);
+        let html = html_page("VC", &format!(
+            "<h1>VC Repositories</h1>
+            <p>Welcome to VC — a distributed version control system.</p>
+            <table class=\"data-table\">
+                <thead><tr><th>Name</th><th>Owner</th><th>Description</th></tr></thead>
+                <tbody>
+                    {}
+                </tbody>
+            </table>
+            <p><a href=\"/users\">Users</a> &bull; <a href=\"/prs\">Pull Requests</a></p>",
+            render_repo_rows(&repos)
+        ));
+        return http_html(&html);
     }
     if path.starts_with("/repos/") && method == "GET" {
         let name = &path["/repos/".len()..];
         let store = RepoStore::load(&data_dir.join("repos.json")).unwrap_or(RepoStore { repos: std::collections::HashMap::new() });
         if let Some(repo) = store.get(name) {
-            let mut html = String::from(&format!("<html><body><h1>Repository: {}</h1>", repo.name));
-            html.push_str(&format!("<p>Owner: {}</p>", repo.owner));
-            html.push_str(&format!("<p>Description: {}</p>", repo.description));
-            html.push_str(&format!("<p><a href=\"/\">Back to repos</a></p>"));
-            html.push_str("</body></html>");
-            return format!("HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\n\r\n{}", html.len(), html);
+            let html = html_page(&format!("Repo: {}", repo.name), &format!(
+                "<h1>Repository: {}</h1>
+                <table class=\"info-table\">
+                    <tr><th>Name</th><td>{}</td></tr>
+                    <tr><th>Owner</th><td>{}</td></tr>
+                    <tr><th>Description</th><td>{}</td></tr>
+                    <tr><th>Created</th><td>{}</td></tr>
+                </table>
+                <p><a href=\"/\">&larr; Back to repositories</a></p>",
+                repo.name, repo.name, repo.owner, repo.description, format_time(repo.created_at)
+            ));
+            return http_html(&html);
         } else {
-            return "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n".to_string();
+            return http_404();
         }
     }
     if path == "/prs" && method == "GET" {
         let store = PRStore::load(&data_dir.join("pull_requests.json")).unwrap_or(PRStore { prs: std::collections::HashMap::new(), next_id: 1 });
         let prs = store.list();
-        let mut html = String::from("<html><body><h1>Pull Requests</h1><ul>");
-        for pr in prs {
-            html.push_str(&format!("<li>#{} {} → {}: {} ({:?})</li>", pr.id, pr.source_branch, pr.target_branch, pr.title, pr.status));
-        }
-        html.push_str("</ul></body></html>");
-        return format!("HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\n\r\n{}", html.len(), html);
+        let html = html_page("Pull Requests", &format!(
+            "<h1>Pull Requests</h1>
+            <table class=\"data-table\">
+                <thead><tr><th>ID</th><th>Title</th><th>Source</th><th>Target</th><th>Author</th><th>Status</th></tr></thead>
+                <tbody>
+                    {}
+                </tbody>
+            </table>
+            <p><a href=\"/\">&larr; Back to home</a></p>",
+            render_pr_rows(&prs)
+        ));
+        return http_html(&html);
     }
     if path == "/users" && method == "GET" {
         let store = AuthStore::load(&data_dir.join("users.json")).unwrap_or(AuthStore { users: std::collections::HashMap::new(), sessions: std::collections::HashMap::new() });
         let users = store.list_users();
-        let mut html = String::from("<html><body><h1>Users</h1><ul>");
-        for u in users {
-            html.push_str(&format!("<li>{} ({:?})</li>", u.username, u.role));
-        }
-        html.push_str("</ul></body></html>");
-        return format!("HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\n\r\n{}", html.len(), html);
+        let html = html_page("Users", &format!(
+            "<h1>Users</h1>
+            <table class=\"data-table\">
+                <thead><tr><th>Username</th><th>Role</th></tr></thead>
+                <tbody>
+                    {}
+                </tbody>
+            </table>
+            <p><a href=\"/\">&larr; Back to home</a></p>",
+            render_user_rows(&users)
+        ));
+        return http_html(&html);
     }
 
+    http_404()
+}
+
+fn http_html(body: &str) -> String {
+    format!("HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\n\r\n{}", body.len(), body)
+}
+
+fn http_404() -> String {
     "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n".to_string()
+}
+
+fn html_page(title: &str, content: &str) -> String {
+    format!(
+        "<!DOCTYPE html>
+<html lang=\"en\">
+<head>
+    <meta charset=\"UTF-8\">
+    <meta name=\"viewport\" content=\"width=device-width, initial-scale=1.0\">
+    <title>{title} — VC</title>
+    <style>
+        * {{ margin: 0; padding: 0; box-sizing: border-box; }}
+        body {{
+            font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Oxygen, Ubuntu, Cantarell, sans-serif;
+            background: #f5f5f7;
+            color: #333;
+            line-height: 1.6;
+        }}
+        header {{
+            background: #1a1a1a;
+            color: #fff;
+            padding: 1rem 2rem;
+            position: sticky;
+            top: 0;
+            z-index: 100;
+        }}
+        header h1 {{
+            font-size: 1.25rem;
+            font-weight: 600;
+            letter-spacing: -0.5px;
+        }}
+        header a {{
+            color: #4da6ff;
+            text-decoration: none;
+            margin-left: 1.5rem;
+            font-size: 0.9rem;
+        }}
+        header a:hover {{ text-decoration: underline; }}
+        main {{ max-width: 1000px; margin: 2rem auto; padding: 0 1rem; }}
+        h1 {{
+            font-size: 2rem;
+            margin-bottom: 1rem;
+            color: #1a1a1a;
+        }}
+        p {{ margin-bottom: 1rem; color: #666; }}
+        .data-table, .info-table {{
+            width: 100%;
+            border-collapse: collapse;
+            background: #fff;
+            border-radius: 8px;
+            overflow: hidden;
+            box-shadow: 0 1px 3px rgba(0,0,0,0.1);
+            margin-bottom: 1.5rem;
+        }}
+        .data-table th, .data-table td,
+        .info-table th, .info-table td {{
+            padding: 1rem;
+            text-align: left;
+            border-bottom: 1px solid #e5e5e5;
+        }}
+        .data-table th, .info-table th {{
+            background: #f9f9f9;
+            font-weight: 600;
+            font-size: 0.85rem;
+            text-transform: uppercase;
+            letter-spacing: 0.5px;
+            color: #666;
+        }}
+        .data-table tr:last-child td {{ border-bottom: none; }}
+        .data-table tr:hover {{ background: #fafafa; }}
+        .status-badge {{
+            display: inline-block;
+            padding: 0.2rem 0.6rem;
+            border-radius: 12px;
+            font-size: 0.75rem;
+            font-weight: 600;
+            text-transform: uppercase;
+        }}
+        .status-open {{ background: #e7f5ff; color: #0066cc; }}
+        .status-merged {{ background: #e6f4ea; color: #2e7d32; }}
+        .status-closed {{ background: #fdecea; color: #c62828; }}
+        .role-badge {{
+            display: inline-block;
+            padding: 0.15rem 0.5rem;
+            border-radius: 10px;
+            font-size: 0.7rem;
+            font-weight: 600;
+            background: #e5e5e5;
+            color: #333;
+        }}
+        .nav-links {{
+            margin-top: 1rem;
+        }}
+        .nav-links a {{
+            color: #0066cc;
+            text-decoration: none;
+        }}
+        .nav-links a:hover {{ text-decoration: underline; }}
+    </style>
+</head>
+<body>
+    <header>
+        <h1>VC</h1>
+        <a href=\"/\">Repositories</a>
+        <a href=\"/users\">Users</a>
+        <a href=\"/prs\">Pull Requests</a>
+    </header>
+    <main>
+        {content}
+    </main>
+</body>
+</html>"
+    )
+}
+
+fn render_repo_rows(repos: &[&core::repo_meta::RepoMeta]) -> String {
+    if repos.is_empty() {
+        return "<tr><td colspan=\"3\" style=\"text-align:center; padding: 2rem; color: #666;\">No repositories found.</td></tr>".to_string();
+    }
+    repos.iter().map(|r| format!(
+        "<tr><td><a href=\"/repos/{}\"><strong>{}</strong></a></td><td>{}</td><td>{}</td></tr>",
+        r.name, r.name, r.owner, if r.description.is_empty() { "—" } else { &r.description }
+    )).collect::<Vec<_>>().join("")
+}
+
+fn render_pr_rows(prs: &[&core::pull_request::PullRequest]) -> String {
+    if prs.is_empty() {
+        return "<tr><td colspan=\"6\" style=\"text-align:center; padding: 2rem; color: #666;\">No pull requests found.</td></tr>".to_string();
+    }
+    prs.iter().map(|pr| {
+        let status_class = match pr.status {
+            core::pull_request::PRStatus::Open => "status-open",
+            core::pull_request::PRStatus::Merged => "status-merged",
+            core::pull_request::PRStatus::Closed => "status-closed",
+        };
+        let status_text = match pr.status {
+            core::pull_request::PRStatus::Open => "Open",
+            core::pull_request::PRStatus::Merged => "Merged",
+            core::pull_request::PRStatus::Closed => "Closed",
+        };
+        format!(
+            "<tr><td><strong>#{}</strong></td><td>{}</td><td><code>{}</code></td><td><code>{}</code></td><td>{}</td><td><span class=\"status-badge {}\">{}</span></td></tr>",
+            pr.id, pr.title, pr.source_branch, pr.target_branch, pr.author, status_class, status_text
+        )
+    }).collect::<Vec<_>>().join("")
+}
+
+fn render_user_rows(users: &[&core::auth::User]) -> String {
+    if users.is_empty() {
+        return "<tr><td colspan=\"2\" style=\"text-align:center; padding: 2rem; color: #666;\">No users found.</td></tr>".to_string();
+    }
+    users.iter().map(|u| {
+        let role_text = match u.role {
+            core::auth::UserRole::Admin => "Admin",
+            core::auth::UserRole::Member => "Member",
+            core::auth::UserRole::Guest => "Guest",
+        };
+        format!("<tr><td>{}</td><td><span class=\"role-badge\">{}</span></td></tr>", u.username, role_text)
+    }).collect::<Vec<_>>().join("")
+}
+
+fn format_time(ts: u64) -> String {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    let diff = now.saturating_sub(ts);
+    let days = diff / 86400;
+    if days == 0 { "Just now".to_string() }
+    else if days == 1 { "1 day ago".to_string() }
+    else if days < 30 { format!("{} days ago", days) }
+    else { format!("{} days ago", days) }
 }
 
 fn walkdir(root: &Path) -> Vec<std::path::PathBuf> {
